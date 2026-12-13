@@ -11,9 +11,10 @@ Year is taken from, in order:
   1. a date in the filename (Dropbox Camera Uploads names files like
      "2019-05-03 12.34.56.jpg"; also matches IMG_20190503_..., PXL_20190503_...)
   2. the file's client_modified date (the original file date when uploaded)
-  3. for photos without a date in the name (DSC0042.JPG, ...), the EXIF
-     "date taken" is read after download, and the file is moved to that year
-     if it differs. Moves are remembered in dest/.dropbox_by_year_moves.jsonl
+  3. for photos and videos without a date in the name (DSC0042.JPG,
+     MVI_0042.MOV, ...), the EXIF "date taken" (photos) or the recording date
+     (MP4/MOV/M4V/3GP videos) is read after download, and the file is moved to
+     that year if it differs. Moves are remembered in dest/.dropbox_by_year_moves.jsonl
      so re-runs skip those files instead of downloading them again.
 
 Re-running is safe: files already downloaded with the right size are skipped.
@@ -40,11 +41,13 @@ import json
 import logging
 import os
 import re
+import struct
 import sys
 import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import dropbox
@@ -72,8 +75,11 @@ EXIF_EXT = {
     ".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2", ".raf",
 }
 
+# Video formats (ISO base media / QuickTime) whose recording date can be read
+MP4_EXT = {".mp4", ".mov", ".m4v", ".3gp"}
+
 TOKEN_FILE = Path.home() / ".dropbox_by_year_token.json"
-MOVES_FILE = ".dropbox_by_year_moves.jsonl"  # in dest: files moved by EXIF date
+MOVES_FILE = ".dropbox_by_year_moves.jsonl"  # in dest: files moved by date taken
 
 # 2019-05-03 / 2019_05_03 / 20190503 at a word-ish boundary, years 1990-2039
 DATE_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)")
@@ -157,8 +163,61 @@ def exif_year(path: Path):
     return None
 
 
+def _find_box(f, start: int, end: int, name: bytes):
+    """Find an MP4/QuickTime box between start and end; return its payload
+    (start, end) offsets, or None. Skips over boxes without reading them."""
+    pos = start
+    while pos + 8 <= end:
+        f.seek(pos)
+        size, typ = struct.unpack(">I4s", f.read(8))
+        hdr = 8
+        if size == 1:  # 64-bit size
+            size, hdr = struct.unpack(">Q", f.read(8))[0], 16
+        elif size == 0:  # box runs to the end
+            size = end - pos
+        if size < hdr:
+            return None
+        if typ == name:
+            return pos + hdr, pos + size
+        pos += size
+    return None
+
+
+def mp4_year(path: Path):
+    """Year from an MP4/MOV video's recording date (moov/mvhd creation time,
+    seconds since 1904 in UTC), or None."""
+    try:
+        with open(path, "rb") as f:
+            moov = _find_box(f, 0, os.fstat(f.fileno()).st_size, b"moov")
+            mvhd = moov and _find_box(f, *moov, b"mvhd")
+            if not mvhd:
+                return None
+            f.seek(mvhd[0])
+            data = f.read(12)
+        if data[0] == 1:  # version 1: 64-bit times
+            secs = struct.unpack(">Q", data[4:12])[0]
+        else:
+            secs = struct.unpack(">I", data[4:8])[0]
+        if secs == 0:  # not set
+            return None
+        year = (datetime(1904, 1, 1) + timedelta(seconds=secs)).year
+    except (OSError, struct.error, OverflowError, IndexError):
+        return None
+    return str(year) if 1990 <= year <= time.localtime().tm_year else None
+
+
+def date_taken_year(path: Path):
+    """Year the photo was taken or the video recorded, or None."""
+    ext = path.suffix.lower()
+    if ext in MP4_EXT:
+        return mp4_year(path)
+    if ext in EXIF_EXT and exifread is not None:
+        return exif_year(path)
+    return None
+
+
 def load_moves(dest: Path) -> dict:
-    """Dropbox file id -> path relative to dest, for files moved by EXIF date."""
+    """Dropbox file id -> path relative to dest, for files moved by date taken."""
     moves, f = {}, dest / MOVES_FILE
     if f.exists():
         for line in f.read_text().splitlines():
@@ -256,7 +315,8 @@ def main():
     ap.add_argument("--include-deleted", action="store_true",
                     help="also download deleted files that Dropbox still keeps (last version)")
     ap.add_argument("--no-exif", action="store_true",
-                    help="don't move photos to the year of their EXIF date taken")
+                    help="don't move photos and videos to the year they were taken "
+                         "(EXIF date taken / video recording date)")
     a = ap.parse_args()
 
     if a.login:
@@ -274,10 +334,10 @@ def main():
     dest = a.dest.expanduser() if a.dest else None
     moves = load_moves(dest) if dest else {}
     use_exif = not a.no_exif
+    date_ext = (EXIF_EXT | MP4_EXT) if exifread else MP4_EXT
     if use_exif and exifread is None:
-        print("Note: exifread is not installed, so EXIF dates are not used "
+        print("Note: exifread is not installed, so photo EXIF dates are not used "
               "(pip install exifread).")
-        use_exif = False
 
     def add(md, is_deleted):
         y, from_name = year_of(md)
@@ -314,9 +374,9 @@ def main():
         print(f"  {y}: {per_year[y]}{extra}")
     if use_exif:
         n_check = sum(1 for f in files if not f[3] and f[2].id not in moves
-                      and Path(f[2].name).suffix.lower() in EXIF_EXT)
+                      and Path(f[2].name).suffix.lower() in date_ext)
         if n_check:
-            print(f"{n_check} photos have no date in their name; their EXIF date taken "
+            print(f"{n_check} photos/videos have no date in their name; their date taken "
                   "is checked after download and may move them to another year.")
     if a.dry_run or not files:
         return
@@ -333,7 +393,7 @@ def main():
         else:
             tgt = unique_target(dest / y, md, taken, lock)
             check = (use_exif and not from_name
-                     and Path(md.name).suffix.lower() in EXIF_EXT)
+                     and Path(md.name).suffix.lower() in date_ext)
         jobs.append((md, d, tgt, y, check))
 
     def move_to_year(md, tgt, year):
@@ -354,7 +414,7 @@ def main():
     def process(md, tgt, d, y, check):
         result = download(md, tgt, d)
         if check:
-            ey = exif_year(tgt)
+            ey = date_taken_year(tgt)
             if ey and ey != y:
                 move_to_year(md, tgt, ey)
                 return result, True
@@ -371,7 +431,7 @@ def main():
                 result, moved = f.result()
                 stats[result] += 1
                 if moved:
-                    stats["moved by EXIF"] += 1
+                    stats["moved by date taken"] += 1
                 done_bytes += md.size
             except (ApiError, Exception) as e:
                 stats["failed"] += 1
