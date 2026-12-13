@@ -11,11 +11,15 @@ Year is taken from, in order:
   1. a date in the filename (Dropbox Camera Uploads names files like
      "2019-05-03 12.34.56.jpg"; also matches IMG_20190503_..., PXL_20190503_...)
   2. the file's client_modified date (the original file date when uploaded)
+  3. for photos without a date in the name (DSC0042.JPG, ...), the EXIF
+     "date taken" is read after download, and the file is moved to that year
+     if it differs. Moves are remembered in dest/.dropbox_by_year_moves.jsonl
+     so re-runs skip those files instead of downloading them again.
 
 Re-running is safe: files already downloaded with the right size are skipped.
 
 Setup (once):
-  pip install dropbox
+  pip install dropbox exifread
   1. Go to https://www.dropbox.com/developers/apps -> Create app
      - Scoped access, "Full Dropbox" (or "App folder" if files live there)
   2. Permissions tab: tick files.metadata.read and files.content.read -> Submit
@@ -33,6 +37,7 @@ Usage:
 
 import argparse
 import json
+import logging
 import os
 import re
 import sys
@@ -46,6 +51,12 @@ import dropbox
 from dropbox.exceptions import ApiError, RateLimitError, InternalServerError
 from dropbox.files import DeletedMetadata, FileMetadata
 
+try:
+    import exifread
+    logging.getLogger("exifread").setLevel(logging.ERROR)  # quiet on odd files
+except ImportError:
+    exifread = None
+
 MEDIA_EXT = {
     # images
     ".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".bmp", ".tif", ".tiff",
@@ -55,7 +66,14 @@ MEDIA_EXT = {
     ".mpg", ".mpeg", ".webm",
 }
 
+# Photo formats whose EXIF "date taken" can be read
+EXIF_EXT = {
+    ".jpg", ".jpeg", ".png", ".heic", ".heif", ".tif", ".tiff", ".webp",
+    ".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2", ".raf",
+}
+
 TOKEN_FILE = Path.home() / ".dropbox_by_year_token.json"
+MOVES_FILE = ".dropbox_by_year_moves.jsonl"  # in dest: files moved by EXIF date
 
 # 2019-05-03 / 2019_05_03 / 20190503 at a word-ish boundary, years 1990-2039
 DATE_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)")
@@ -114,13 +132,42 @@ def with_retry(fn, *args, tries=6, **kwargs):
     return fn(*args, **kwargs)
 
 
-def year_of(md: FileMetadata) -> str:
+def year_of(md: FileMetadata):
+    """(year, from_name): from_name is False when the year is only a guess
+    from the file date, so the EXIF date taken is worth checking."""
     m = DATE_RE.search(md.name)
     if m:
-        return m.group(1)
+        return m.group(1), True
     if md.client_modified:
-        return str(md.client_modified.year)
-    return "unknown"
+        return str(md.client_modified.year), False
+    return "unknown", False
+
+
+def exif_year(path: Path):
+    """Year from the photo's EXIF date taken, or None."""
+    try:
+        with open(path, "rb") as f:
+            tags = exifread.process_file(f, details=False, extract_thumbnail=False)
+    except Exception:
+        return None
+    for key in ("EXIF DateTimeOriginal", "EXIF DateTimeDigitized"):
+        m = re.match(r"\s*((?:19|20)\d{2})[:\-]", str(tags.get(key, "")))
+        if m and int(m.group(1)) <= time.localtime().tm_year:
+            return m.group(1)
+    return None
+
+
+def load_moves(dest: Path) -> dict:
+    """Dropbox file id -> path relative to dest, for files moved by EXIF date."""
+    moves, f = {}, dest / MOVES_FILE
+    if f.exists():
+        for line in f.read_text().splitlines():
+            try:
+                d = json.loads(line)
+                moves[d["id"]] = d["path"]
+            except (ValueError, KeyError):
+                pass
+    return moves
 
 
 def is_media(name: str) -> bool:
@@ -208,6 +255,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="list and count, download nothing")
     ap.add_argument("--include-deleted", action="store_true",
                     help="also download deleted files that Dropbox still keeps (last version)")
+    ap.add_argument("--no-exif", action="store_true",
+                    help="don't move photos to the year of their EXIF date taken")
     a = ap.parse_args()
 
     if a.login:
@@ -222,54 +271,107 @@ def main():
     if src and not src.startswith("/"):
         src = "/" + src
 
+    dest = a.dest.expanduser() if a.dest else None
+    moves = load_moves(dest) if dest else {}
+    use_exif = not a.no_exif
+    if use_exif and exifread is None:
+        print("Note: exifread is not installed, so EXIF dates are not used "
+              "(pip install exifread).")
+        use_exif = False
+
+    def add(md, is_deleted):
+        y, from_name = year_of(md)
+        if md.id in moves:  # moved by EXIF date on an earlier run
+            y = Path(moves[md.id]).parts[0]
+        if not a.years or y in a.years:
+            files.append((y, is_deleted, md, from_name))
+
     dbx = make_client()
     print(f"Listing {src or '/'} ...")
-    files, deleted, seen = [], [], 0  # files: (year, is_deleted, metadata)
+    files, deleted, seen = [], [], 0  # files: (year, is_deleted, metadata, from_name)
     for md in list_media(dbx, src, a.include_deleted):
         seen += 1
         if seen % 1000 == 0:
             print(f"  {seen} media entries found so far")
         if isinstance(md, DeletedMetadata):
             deleted.append(md)
-            continue
-        y = year_of(md)
-        if not a.years or y in a.years:
-            files.append((y, False, md))
+        else:
+            add(md, False)
 
     if deleted:
         print(f"Looking up the last version of {len(deleted)} deleted files ...")
         for md in resolve_deleted(deleted, a.workers):
-            y = year_of(md)
-            if not a.years or y in a.years:
-                files.append((y, True, md))
+            add(md, True)
 
-    n_deleted = sum(1 for _, d, _ in files if d)
-    per_year = Counter(y for y, _, _ in files)
-    del_per_year = Counter(y for y, d, _ in files if d)
-    total_gb = sum(md.size for _, _, md in files) / 1e9
+    n_deleted = sum(1 for f in files if f[1])
+    per_year = Counter(f[0] for f in files)
+    del_per_year = Counter(f[0] for f in files if f[1])
+    total_gb = sum(f[2].size for f in files) / 1e9
     print(f"\n{len(files)} files, {total_gb:.1f} GB"
           + (f" (of which {n_deleted} deleted)" if a.include_deleted else ""))
     for y in sorted(per_year):
         extra = f"  ({del_per_year[y]} deleted)" if del_per_year[y] else ""
         print(f"  {y}: {per_year[y]}{extra}")
+    if use_exif:
+        n_check = sum(1 for f in files if not f[3] and f[2].id not in moves
+                      and Path(f[2].name).suffix.lower() in EXIF_EXT)
+        if n_check:
+            print(f"{n_check} photos have no date in their name; their EXIF date taken "
+                  "is checked after download and may move them to another year.")
     if a.dry_run or not files:
         return
 
-    dest = a.dest.expanduser()
     # Sort by Dropbox path so same-name files get the same _1, _2 suffix on every
     # run; live files first, so --include-deleted never renames them
     files.sort(key=lambda f: (f[0], f[1], f[2].path_lower))
     taken, lock = set(), threading.Lock()
-    jobs = [(md, d, unique_target(dest / y, md, taken, lock)) for y, d, md in files]
+    taken.update(str(dest / rel).lower() for rel in moves.values())
+    jobs = []
+    for y, d, md, from_name in files:
+        if md.id in moves:
+            tgt, check = dest / moves[md.id], False
+        else:
+            tgt = unique_target(dest / y, md, taken, lock)
+            check = (use_exif and not from_name
+                     and Path(md.name).suffix.lower() in EXIF_EXT)
+        jobs.append((md, d, tgt, y, check))
+
+    def move_to_year(md, tgt, year):
+        """Move a downloaded file into another year folder and remember it."""
+        with lock:
+            new = dest / year / md.name
+            n = 1
+            while str(new).lower() in taken or new.exists():
+                new = dest / year / f"{Path(md.name).stem}_{n}{Path(md.name).suffix}"
+                n += 1
+            taken.add(str(new).lower())
+            new.parent.mkdir(parents=True, exist_ok=True)
+            tgt.replace(new)
+            rel = new.relative_to(dest).as_posix()
+            with open(dest / MOVES_FILE, "a") as f:
+                f.write(json.dumps({"id": md.id, "path": rel}) + "\n")
+
+    def process(md, tgt, d, y, check):
+        result = download(md, tgt, d)
+        if check:
+            ey = exif_year(tgt)
+            if ey and ey != y:
+                move_to_year(md, tgt, ey)
+                return result, True
+        return result, False
 
     stats, failed = Counter(), []
     done_bytes, t0 = 0, time.time()
     with ThreadPoolExecutor(max_workers=a.workers) as pool:
-        futs = {pool.submit(download, md, tgt, d): (md, tgt) for md, d, tgt in jobs}
+        futs = {pool.submit(process, md, tgt, d, y, check): (md, tgt)
+                for md, d, tgt, y, check in jobs}
         for i, f in enumerate(as_completed(futs), 1):
             md, tgt = futs[f]
             try:
-                stats[f.result()] += 1
+                result, moved = f.result()
+                stats[result] += 1
+                if moved:
+                    stats["moved by EXIF"] += 1
                 done_bytes += md.size
             except (ApiError, Exception) as e:
                 stats["failed"] += 1

@@ -28,6 +28,10 @@ source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
+On Debian/Ubuntu, if creating the venv fails with "ensurepip is not available", install the venv package first: `sudo apt install python3-venv`.
+
+This installs the [Dropbox SDK](https://github.com/dropbox/dropbox-sdk-python) and [ExifRead](https://github.com/ianare/exif-py) (used to read the date a photo was taken).
+
 ### 2. Create a Dropbox app
 
 1. Go to <https://www.dropbox.com/developers/apps> and click **Create app**.
@@ -81,11 +85,13 @@ The last saved version of each deleted file is downloaded into the same year fol
 | `--workers` | Number of parallel downloads (default 6). |
 | `--dry-run` | List and count, download nothing. |
 | `--include-deleted` | Also download deleted files that Dropbox still keeps (their last version). |
+| `--no-exif` | Don't move photos to the year of their EXIF date taken. |
 | `--login` / `--app-key` | Authorize the script (see Setup). |
 
 ## How it works
 
 - **Choosing the year.** It first looks for a date in the filename. That covers Camera Uploads names like `2019-05-03 12.34.56.jpg` and phone names like `IMG_20190503_…` and `PXL_20190503_…`. If there is none, it uses the file's original modified date (`client_modified`). Files with no usable date go to `unknown/`.
+- **EXIF date taken.** For photos without a date in the name (like `DSC0042.JPG`), the modified date may be when the file was uploaded or copied rather than when it was taken. After downloading such a photo, the script reads its EXIF "date taken" and, if the year differs, moves the photo to the right year folder. Moves are recorded in `dest/.dropbox_by_year_moves.jsonl`, so re-runs find those files in their new place instead of downloading them again; don't delete that file. Photos downloaded by an earlier run are checked and moved too, without downloading them again. Works for JPEG, HEIC, PNG, WebP, TIFF and most raw formats; turn it off with `--no-exif`.
 - **Resuming.** Files already downloaded with the right size are skipped. Downloads are written to a `.part` file first and renamed when complete (a failed download's `.part` file is deleted), so you can stop the script and re-run it at any time.
 - **Failures.** Failed files are listed in `dest/failed.txt`; running the script again retries them.
 - **Rate limits.** It waits and retries when Dropbox rate-limits it or returns server errors.
@@ -99,4 +105,5 @@ Supported extensions include common image (`jpg`, `png`, `heic`, `gif`, `webp`, 
 
 - Deleted files that Dropbox no longer keeps can't be recovered and are skipped. It hasn't been verified whether every file inside a folder that was deleted as a whole is listed; check the `--dry-run` counts.
 
-- A camera-named file like `DSC0042.JPG` that was uploaded long after it was taken may be filed under its upload year, because the script does not read the EXIF "date taken".
+- The EXIF date is only known after a photo is downloaded. So on the first run, `--dry-run` counts and the `--years` filter use the filename or modified date; photos already moved by an earlier run are counted under their EXIF year.
+- Videos without a date in the name are filed by their modified date; their embedded recording date is not read.
