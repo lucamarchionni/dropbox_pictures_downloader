@@ -151,8 +151,12 @@ def download(md: FileMetadata, target: Path) -> str:
         return "skipped"
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(target.suffix + ".part")
-    with_retry(thread_client().files_download_to_file, str(tmp), md.id)
-    tmp.replace(target)
+    try:
+        with_retry(thread_client().files_download_to_file, str(tmp), md.id)
+        tmp.replace(target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)  # don't leave half-downloaded files behind
+        raise
     if md.client_modified:  # keep original date on the local file
         ts = md.client_modified.timestamp()
         os.utime(target, (ts, ts))
@@ -177,8 +181,8 @@ def main():
             sys.exit("--login needs --app-key")
         login(a.app_key)
         return
-    if not a.dest:
-        sys.exit("--dest is required")
+    if not a.dest and not a.dry_run:
+        sys.exit("--dest is required (unless --dry-run)")
 
     src = a.src.rstrip("/")
     if src and not src.startswith("/"):
@@ -204,6 +208,8 @@ def main():
         return
 
     dest = a.dest.expanduser()
+    # Sort by Dropbox path so same-name files get the same _1, _2 suffix on every run
+    files.sort(key=lambda f: (f[0], f[1].path_lower))
     taken, lock = set(), threading.Lock()
     jobs = [(md, unique_target(dest / y, md, taken, lock)) for y, md in files]
 
@@ -225,6 +231,7 @@ def main():
 
     print()
     if failed:
+        dest.mkdir(parents=True, exist_ok=True)
         log = dest / "failed.txt"
         log.write_text("\n".join(failed))
         print(f"{len(failed)} failures logged to {log}; re-run to retry them.")

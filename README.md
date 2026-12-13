@@ -65,7 +65,7 @@ Use `--src ""` to scan your whole Dropbox.
 | Option | Description |
 |---|---|
 | `--src` | Dropbox folder to scan, e.g. `"/Camera Uploads"`. `""` means the whole Dropbox. Subfolders are included. |
-| `--dest` | Local destination folder. |
+| `--dest` | Local destination folder (not needed with `--dry-run`). |
 | `--years` | Only download these years, e.g. `--years 2019 2020`. |
 | `--workers` | Number of parallel downloads (default 6). |
 | `--dry-run` | List and count, download nothing. |
@@ -74,11 +74,11 @@ Use `--src ""` to scan your whole Dropbox.
 ## How it works
 
 - **Choosing the year.** It first looks for a date in the filename. That covers Camera Uploads names like `2019-05-03 12.34.56.jpg` and phone names like `IMG_20190503_…` and `PXL_20190503_…`. If there is none, it uses the file's original modified date (`client_modified`). Files with no usable date go to `unknown/`.
-- **Resuming.** Files already downloaded with the right size are skipped. Downloads are written to a `.part` file first and renamed when complete, so you can stop the script and re-run it at any time.
+- **Resuming.** Files already downloaded with the right size are skipped. Downloads are written to a `.part` file first and renamed when complete (a failed download's `.part` file is deleted), so you can stop the script and re-run it at any time.
 - **Failures.** Failed files are listed in `dest/failed.txt`; running the script again retries them.
 - **Rate limits.** It waits and retries when Dropbox rate-limits it or returns server errors.
 - **File dates.** Each local file keeps its original modified date.
-- **Same names.** Files with the same name from different Dropbox folders are renamed (`name_1.jpg`, `name_2.jpg`, …) so nothing gets overwritten.
+- **Same names.** Files with the same name from different Dropbox folders are renamed (`name_1.jpg`, `name_2.jpg`, …) so nothing gets overwritten. Suffixes are assigned in Dropbox path order, so they stay the same across runs.
 - **Team accounts.** The team space root is used automatically, so team folders are visible.
 
 Supported extensions include common image (`jpg`, `png`, `heic`, `gif`, `webp`, …), raw (`dng`, `cr2`, `cr3`, `nef`, `arw`, …) and video (`mp4`, `mov`, `avi`, `mkv`, `3gp`, `mts`, …) formats. See `MEDIA_EXT` in the script for the full list.
@@ -86,4 +86,3 @@ Supported extensions include common image (`jpg`, `png`, `heic`, `gif`, `webp`, 
 ## Limitations
 
 - A camera-named file like `DSC0042.JPG` that was uploaded long after it was taken may be filed under its upload year, because the script does not read the EXIF "date taken".
-- When several files share a name within the same year, which one gets the `_1` suffix depends on the order Dropbox lists them, which can vary between runs.
