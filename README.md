@@ -60,6 +60,17 @@ python dropbox_by_year.py --src "/Photos" --dest ~/Pictures/Dropbox --years 2018
 
 Use `--src ""` to scan your whole Dropbox.
 
+### Deleted files
+
+Add `--include-deleted` to also download files you deleted from Dropbox, as long as Dropbox still keeps them (30 days on Basic and Plus plans, 180 days on Professional and Business plans):
+
+```bash
+python dropbox_by_year.py --src "/Camera Uploads" --include-deleted --dry-run
+python dropbox_by_year.py --src "/Camera Uploads" --dest ~/Pictures/Dropbox --include-deleted
+```
+
+The last saved version of each deleted file is downloaded into the same year folders as the other files. Nothing is restored in your Dropbox. Each deleted file needs one extra request to look up its last version, so listing takes longer when there are many. The dry run shows how many deleted files were found per year.
+
 ### Options
 
 | Option | Description |
@@ -69,6 +80,7 @@ Use `--src ""` to scan your whole Dropbox.
 | `--years` | Only download these years, e.g. `--years 2019 2020`. |
 | `--workers` | Number of parallel downloads (default 6). |
 | `--dry-run` | List and count, download nothing. |
+| `--include-deleted` | Also download deleted files that Dropbox still keeps (their last version). |
 | `--login` / `--app-key` | Authorize the script (see Setup). |
 
 ## How it works
@@ -78,11 +90,13 @@ Use `--src ""` to scan your whole Dropbox.
 - **Failures.** Failed files are listed in `dest/failed.txt`; running the script again retries them.
 - **Rate limits.** It waits and retries when Dropbox rate-limits it or returns server errors.
 - **File dates.** Each local file keeps its original modified date.
-- **Same names.** Files with the same name from different Dropbox folders are renamed (`name_1.jpg`, `name_2.jpg`, …) so nothing gets overwritten. Suffixes are assigned in Dropbox path order, so they stay the same across runs.
+- **Same names.** Files with the same name from different Dropbox folders are renamed (`name_1.jpg`, `name_2.jpg`, …) so nothing gets overwritten. Suffixes are assigned in Dropbox path order, so they stay the same across runs. Deleted files come after the others, so `--include-deleted` never renames files you already have.
 - **Team accounts.** The team space root is used automatically, so team folders are visible.
 
 Supported extensions include common image (`jpg`, `png`, `heic`, `gif`, `webp`, …), raw (`dng`, `cr2`, `cr3`, `nef`, `arw`, …) and video (`mp4`, `mov`, `avi`, `mkv`, `3gp`, `mts`, …) formats. See `MEDIA_EXT` in the script for the full list.
 
 ## Limitations
+
+- Deleted files that Dropbox no longer keeps can't be recovered and are skipped. It hasn't been verified whether every file inside a folder that was deleted as a whole is listed; check the `--dry-run` counts.
 
 - A camera-named file like `DSC0042.JPG` that was uploaded long after it was taken may be filed under its upload year, because the script does not read the EXIF "date taken".

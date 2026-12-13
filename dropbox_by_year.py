@@ -27,7 +27,8 @@ Setup (once):
 Usage:
   python dropbox_by_year.py --src "/Camera Uploads" --dest ~/Pictures/Dropbox
   python dropbox_by_year.py --src "/Photos" --dest D:\\Photos --years 2018 2019
-  python dropbox_by_year.py --src "" --dest ./out --dry-run      # whole Dropbox, just count
+  python dropbox_by_year.py --src "" --dry-run                   # whole Dropbox, just count
+  python dropbox_by_year.py --src "/Camera Uploads" --dest ~/Pictures/Dropbox --include-deleted
 """
 
 import argparse
@@ -43,7 +44,7 @@ from pathlib import Path
 
 import dropbox
 from dropbox.exceptions import ApiError, RateLimitError, InternalServerError
-from dropbox.files import FileMetadata
+from dropbox.files import DeletedMetadata, FileMetadata
 
 MEDIA_EXT = {
     # images
@@ -122,15 +123,45 @@ def year_of(md: FileMetadata) -> str:
     return "unknown"
 
 
-def list_media(dbx: dropbox.Dropbox, src: str):
-    res = with_retry(dbx.files_list_folder, src, recursive=True, limit=2000)
+def is_media(name: str) -> bool:
+    return Path(name).suffix.lower() in MEDIA_EXT
+
+
+def list_media(dbx: dropbox.Dropbox, src: str, include_deleted: bool = False):
+    """Yield FileMetadata for live media files, and DeletedMetadata for deleted
+    ones when include_deleted is set."""
+    res = with_retry(dbx.files_list_folder, src, recursive=True, limit=2000,
+                     include_deleted=include_deleted)
     while True:
         for e in res.entries:
-            if isinstance(e, FileMetadata) and Path(e.name).suffix.lower() in MEDIA_EXT:
+            if isinstance(e, (FileMetadata, DeletedMetadata)) and is_media(e.name):
                 yield e
         if not res.has_more:
             break
         res = with_retry(dbx.files_list_folder_continue, res.cursor)
+
+
+def last_revision(d: DeletedMetadata):
+    """The last saved version of a deleted file (FileMetadata with rev, size and
+    date), or None if Dropbox no longer keeps it."""
+    try:
+        res = with_retry(thread_client().files_list_revisions, d.path_lower, limit=1)
+    except ApiError:
+        return None
+    return res.entries[0] if res.entries else None
+
+
+def resolve_deleted(deleted: list, workers: int) -> list:
+    """Look up the last revision of each deleted file, in parallel."""
+    found = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for i, rev in enumerate(pool.map(last_revision, deleted), 1):
+            if rev is not None and is_media(rev.name):
+                found.append(rev)
+            if i % 100 == 0 or i == len(deleted):
+                print(f"\r  looked up {i}/{len(deleted)} deleted files", end="", flush=True)
+    print()
+    return found
 
 
 def unique_target(folder: Path, md: FileMetadata, taken: set, lock: threading.Lock) -> Path:
@@ -146,13 +177,14 @@ def unique_target(folder: Path, md: FileMetadata, taken: set, lock: threading.Lo
         return target
 
 
-def download(md: FileMetadata, target: Path) -> str:
+def download(md: FileMetadata, target: Path, deleted: bool = False) -> str:
     if target.exists() and target.stat().st_size == md.size:
         return "skipped"
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(target.suffix + ".part")
+    source = f"rev:{md.rev}" if deleted else md.id
     try:
-        with_retry(thread_client().files_download_to_file, str(tmp), md.id)
+        with_retry(thread_client().files_download_to_file, str(tmp), source)
         tmp.replace(target)
     except BaseException:
         tmp.unlink(missing_ok=True)  # don't leave half-downloaded files behind
@@ -174,6 +206,8 @@ def main():
     ap.add_argument("--years", nargs="*", help="only these years, e.g. 2019 2020")
     ap.add_argument("--workers", type=int, default=6, help="parallel downloads (default 6)")
     ap.add_argument("--dry-run", action="store_true", help="list and count, download nothing")
+    ap.add_argument("--include-deleted", action="store_true",
+                    help="also download deleted files that Dropbox still keeps (last version)")
     a = ap.parse_args()
 
     if a.login:
@@ -190,33 +224,48 @@ def main():
 
     dbx = make_client()
     print(f"Listing {src or '/'} ...")
-    files = []
-    for md in list_media(dbx, src):
-        y = year_of(md)
-        if a.years and y not in a.years:
+    files, deleted, seen = [], [], 0  # files: (year, is_deleted, metadata)
+    for md in list_media(dbx, src, a.include_deleted):
+        seen += 1
+        if seen % 1000 == 0:
+            print(f"  {seen} media entries found so far")
+        if isinstance(md, DeletedMetadata):
+            deleted.append(md)
             continue
-        files.append((y, md))
-        if len(files) % 1000 == 0:
-            print(f"  {len(files)} media files found so far")
+        y = year_of(md)
+        if not a.years or y in a.years:
+            files.append((y, False, md))
 
-    per_year = Counter(y for y, _ in files)
-    total_gb = sum(md.size for _, md in files) / 1e9
-    print(f"\n{len(files)} files, {total_gb:.1f} GB")
+    if deleted:
+        print(f"Looking up the last version of {len(deleted)} deleted files ...")
+        for md in resolve_deleted(deleted, a.workers):
+            y = year_of(md)
+            if not a.years or y in a.years:
+                files.append((y, True, md))
+
+    n_deleted = sum(1 for _, d, _ in files if d)
+    per_year = Counter(y for y, _, _ in files)
+    del_per_year = Counter(y for y, d, _ in files if d)
+    total_gb = sum(md.size for _, _, md in files) / 1e9
+    print(f"\n{len(files)} files, {total_gb:.1f} GB"
+          + (f" (of which {n_deleted} deleted)" if a.include_deleted else ""))
     for y in sorted(per_year):
-        print(f"  {y}: {per_year[y]}")
+        extra = f"  ({del_per_year[y]} deleted)" if del_per_year[y] else ""
+        print(f"  {y}: {per_year[y]}{extra}")
     if a.dry_run or not files:
         return
 
     dest = a.dest.expanduser()
-    # Sort by Dropbox path so same-name files get the same _1, _2 suffix on every run
-    files.sort(key=lambda f: (f[0], f[1].path_lower))
+    # Sort by Dropbox path so same-name files get the same _1, _2 suffix on every
+    # run; live files first, so --include-deleted never renames them
+    files.sort(key=lambda f: (f[0], f[1], f[2].path_lower))
     taken, lock = set(), threading.Lock()
-    jobs = [(md, unique_target(dest / y, md, taken, lock)) for y, md in files]
+    jobs = [(md, d, unique_target(dest / y, md, taken, lock)) for y, d, md in files]
 
     stats, failed = Counter(), []
     done_bytes, t0 = 0, time.time()
     with ThreadPoolExecutor(max_workers=a.workers) as pool:
-        futs = {pool.submit(download, md, tgt): (md, tgt) for md, tgt in jobs}
+        futs = {pool.submit(download, md, tgt, d): (md, tgt) for md, d, tgt in jobs}
         for i, f in enumerate(as_completed(futs), 1):
             md, tgt = futs[f]
             try:
